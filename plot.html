@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Plot details</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font-family: "Segoe UI", "Noto Sans Oriya", Arial, sans-serif; color: #1b1f24; background: #f4f5f7; }
+  body { display: flex; flex-direction: column; }
+  header { background: #1f2933; color: #fff; padding: 14px 20px; font-size: 22px; font-weight: 600; flex: 0 0 auto; }
+  main { flex: 1 1 auto; display: flex; min-height: 0; }
+  #map { flex: 0 0 60%; min-height: 300px; background: #222; }
+  #panel { flex: 1 1 40%; overflow: auto; padding: 18px 20px; background: #fff; border-left: 1px solid #d8dbe0; }
+  #status { font-size: 18px; margin: 0 0 14px; color: #444; }
+  #status.warn { color: #a33a00; }
+  .buttons { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+  .buttons a { display: inline-block; padding: 10px 16px; font-size: 17px; border-radius: 6px; text-decoration: none; color: #fff; background: #2563eb; }
+  .buttons a.alt { background: #4b5563; }
+  .buttons a[hidden] { display: none; }
+  table { border-collapse: collapse; width: 100%; font-size: 17px; }
+  th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid #e4e6ea; }
+  th { width: 40%; color: #555; font-weight: 600; background: #f8f9fb; }
+  td { word-break: break-word; }
+  @media (max-width: 800px) {
+    main { flex-direction: column; }
+    #map { flex: 0 0 55vh; min-height: 0; }
+    #panel { border-left: 0; border-top: 1px solid #d8dbe0; }
+  }
+</style>
+</head>
+<body>
+<header id="title">Plot details</header>
+<main>
+  <div id="map"></div>
+  <section id="panel">
+    <p id="status">Loading…</p>
+    <div class="buttons">
+      <a id="gmaps" target="_blank" rel="noopener noreferrer" hidden>Google Maps</a>
+    </div>
+    <table id="details" hidden><tbody></tbody></table>
+  </section>
+</main>
+<script>
+(function () {
+  "use strict";
+  var WFS = "https://mapserver.odisha4kgeo.in/geoserver/revenue/wfs";
+  var WMS = "https://mapserver.odisha4kgeo.in/geoserver/revenue/wms";
+  var INFO = "https://odisha4kgeo.in/index.php/mapview/showRevenueInfo";
+
+  var q = new URLSearchParams(location.search);
+  var l = (q.get("l") || "").trim().replace(/^revenue:/, "");
+  var v = (q.get("v") || "").trim();
+  var p = (q.get("p") || "").trim();
+  var ll = null;
+  var llRaw = (q.get("ll") || "").split(",");
+  if (llRaw.length === 2) {
+    var la = parseFloat(llRaw[0]), lo = parseFloat(llRaw[1]);
+    if (isFinite(la) && isFinite(lo)) ll = [la, lo];
+  }
+
+  var statusEl = document.getElementById("status");
+  function setStatus(msg, warn) { statusEl.textContent = msg; statusEl.className = warn ? "warn" : ""; }
+  function setTitle(plot, village) {
+    var t = plot ? "Plot " + plot + (village ? " · " + village : "") : "Plot details";
+    document.getElementById("title").textContent = t;
+    document.title = t;
+  }
+  setTitle(p, v);
+
+  if (typeof L === "undefined") { setStatus("The map could not load. Check the internet connection and reload.", true); return; }
+
+  var map = L.map("map", { maxZoom: 21 }).setView(ll || [20.5, 84.5], ll ? 18 : 7);
+  L.tileLayer("https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}", { maxZoom: 21, maxNativeZoom: 20, attribution: "Imagery © Google · Outlines: CAD data" }).addTo(map);
+
+  if (!l || !/^[A-Za-z0-9_]+$/.test(l)) { setStatus("This link is missing the map name.", true); return; }
+
+  L.tileLayer.wms(WMS, { layers: "revenue:" + l, styles: "revenue", format: "image/png", transparent: true, maxZoom: 21 }).addTo(map);
+
+  // ---- geometry helpers (rings are [lng,lat]) ----
+  function polys(geom) {
+    if (!geom) return [];
+    if (geom.type === "Polygon") return [geom.coordinates];
+    if (geom.type === "MultiPolygon") return geom.coordinates;
+    return [];
+  }
+  function inRing(x, y, ring) {
+    var inside = false;
+    for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      var xi = ring[i][0], yi = ring[i][1], xj = ring[j][0], yj = ring[j][1];
+      if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  }
+  function inPoly(x, y, poly) {
+    if (!inRing(x, y, poly[0])) return false;
+    for (var k = 1; k < poly.length; k++) if (inRing(x, y, poly[k])) return false;
+    return true;
+  }
+  function inGeom(x, y, geom) { return polys(geom).some(function (pg) { return inPoly(x, y, pg); }); }
+  function insidePoint(geom) {
+    var ps = polys(geom);
+    if (!ps.length) return null;
+    // biggest polygon by bbox size
+    var best = ps[0], bestA = -1;
+    ps.forEach(function (pg) {
+      var b = bbox(pg[0]), a = (b[2] - b[0]) * (b[3] - b[1]);
+      if (a > bestA) { bestA = a; best = pg; }
+    });
+    var ring = best[0], n = ring.length;
+    if (n > 1 && ring[0][0] === ring[n - 1][0] && ring[0][1] === ring[n - 1][1]) n--;
+    var sx = 0, sy = 0;
+    for (var i = 0; i < n; i++) { sx += ring[i][0]; sy += ring[i][1]; }
+    var cx = sx / n, cy = sy / n;
+    if (inPoly(cx, cy, best)) return [cx, cy];
+    var b = bbox(ring), y = (b[1] + b[3]) / 2, xs = [];
+    best.forEach(function (r) {
+      for (var a = 0, c = r.length - 1; a < r.length; c = a++) {
+        var y1 = r[a][1], y2 = r[c][1];
+        if ((y1 > y) !== (y2 > y)) xs.push(r[a][0] + (y - y1) * (r[c][0] - r[a][0]) / (y2 - y1));
+      }
+    });
+    xs.sort(function (m, k) { return m - k; });
+    if (xs.length >= 2) return [(xs[0] + xs[1]) / 2, y];
+    return [cx, cy];
+  }
+  function bbox(ring) {
+    var b = [Infinity, Infinity, -Infinity, -Infinity];
+    ring.forEach(function (c) {
+      if (c[0] < b[0]) b[0] = c[0]; if (c[1] < b[1]) b[1] = c[1];
+      if (c[0] > b[2]) b[2] = c[0]; if (c[1] > b[3]) b[3] = c[1];
+    });
+    return b;
+  }
+
+  // ---- WFS ----
+  function wfs(extra) {
+    var params = new URLSearchParams({
+      service: "WFS", version: "1.0.0", request: "GetFeature", typeName: "revenue:" + l,
+      outputFormat: "application/json", srsName: "EPSG:4326",
+      propertyName: "shape_spa,revenue_plot,revenue_village_name,revenue_village_code"
+    });
+    Object.keys(extra).forEach(function (k) { params.set(k, extra[k]); });
+    return fetch(WFS + "?" + params.toString()).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }).then(function (j) { return (j && j.features) || []; });
+  }
+  function esc(s) { return s.replace(/'/g, "''"); }
+
+  // Two villages of one tahasil can share a name: the plot at the saved location, else the nearest.
+  function pick(fs) {
+    if (!ll || fs.length < 2) return fs[0] || null;
+    var lat = ll[0], lng = ll[1], best = fs[0], bestD = Infinity;
+    for (var i = 0; i < fs.length; i++) {
+      if (inGeom(lng, lat, fs[i].geometry)) return fs[i];
+      var c = insidePoint(fs[i].geometry), d = c ? Math.pow(c[0] - lng, 2) + Math.pow(c[1] - lat, 2) : Infinity;
+      if (d < bestD) { bestD = d; best = fs[i]; }
+    }
+    return best;
+  }
+  function findFeature() {
+    var failed = null;
+    var step = (v && p)
+      ? wfs({ CQL_FILTER: "revenue_plot='" + esc(p) + "' AND revenue_village_name='" + esc(v) + "'" })
+          .catch(function (e) { failed = e; return []; })
+      : Promise.resolve([]);
+    return step.then(function (fs) {
+      if (fs.length) return pick(fs);
+      if (!ll) { if (failed) throw failed; return null; }     // no answer is not "not found"
+      var lat = ll[0], lng = ll[1], d = 0.0002;
+      return wfs({ bbox: [lng - d, lat - d, lng + d, lat + d].join(",") + ",EPSG:4326" }).then(pick);
+    });
+  }
+
+  // ---- details ----
+  function loadDetails(pt, props) {
+    var proj = L.CRS.EPSG3857.project(L.latLng(pt[1], pt[0]));
+    var us = l.indexOf("_");
+    var district = us > 0 ? l.slice(0, us) : l, block = us > 0 ? l.slice(us + 1) : "";
+    var body = new URLSearchParams();
+    body.append("coordinatesNew[]", String(pt[0]));
+    body.append("coordinatesNew[]", String(pt[1]));
+    body.append("cordinates[]", String(proj.x));
+    body.append("cordinates[]", String(proj.y));
+    body.append("boundary[district]", district);
+    body.append("boundary[block]", block);
+    body.append("boundary[value]", String(props.revenue_village_code == null ? "" : props.revenue_village_code));
+    body.append("boundary[field]", "revenue_village_code");
+    return fetch(INFO, {
+      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(), credentials: "omit"
+    }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.text();
+    }).then(function (html) {
+      var doc = new DOMParser().parseFromString(html, "text/html");
+      var rows = [];
+      doc.querySelectorAll("tr").forEach(function (tr) {
+        var cells = Array.prototype.map.call(tr.querySelectorAll("th,td"), function (c) {
+          return c.textContent.replace(/\s+/g, " ").trim();
+        }).filter(function (t) { return t !== ":" && t !== ""; });
+        if (cells.length >= 2) rows.push([cells[0], cells.slice(1).join(" ")]);
+      });
+      return rows;
+    });
+  }
+  function showRows(rows) {
+    var tb = document.querySelector("#details tbody");
+    rows.forEach(function (r) {
+      var tr = document.createElement("tr"), th = document.createElement("th"), td = document.createElement("td");
+      th.textContent = r[0]; td.textContent = r[1];
+      tr.appendChild(th); tr.appendChild(td); tb.appendChild(tr);
+    });
+    document.getElementById("details").hidden = false;
+  }
+  function gmaps(lat, lng) {
+    var a = document.getElementById("gmaps");
+    a.href = "https://www.google.com/maps?q=" + lat.toFixed(6) + "," + lng.toFixed(6);
+    a.hidden = false;
+  }
+
+  function savedPlace() {
+    if (ll) { gmaps(ll[0], ll[1]); L.circleMarker(ll, { radius: 8, color: "#ffeb3b", weight: 3 }).addTo(map); }
+  }
+
+  findFeature().then(function (f) {
+    if (!f) {
+      setStatus("This plot was not found on the CAD map." + (ll ? " The map is centred on the saved location." : ""), true);
+      savedPlace();
+      return;
+    }
+    var props = f.properties || {};
+    if (props.revenue_plot != null) setTitle(String(props.revenue_plot), props.revenue_village_name || v);
+    var note = (p && props.revenue_plot != null && String(props.revenue_plot) !== p)
+      ? "Plot " + p + " was not found by number; showing the plot at the saved location. " : "";
+    var layer = L.geoJSON(f.geometry, { style: { color: "#ffeb3b", weight: 4, fillColor: "#ffeb3b", fillOpacity: 0.08 } }).addTo(map);
+    map.fitBounds(layer.getBounds(), { padding: [40, 40], maxZoom: 19 });
+    var pt = insidePoint(f.geometry);
+    if (!pt) { setStatus("CAD data is not available right now.", true); return; }
+    gmaps(pt[1], pt[0]);
+    setStatus("Loading plot details…");
+    return loadDetails(pt, props).then(function (rows) {
+      if (!rows.length) throw new Error("empty");
+      if (note) setStatus(note, true); else statusEl.hidden = true;
+      showRows(rows);
+    }).catch(function () { statusEl.hidden = false; setStatus(note + "CAD data is not available right now.", true); });
+  }).catch(function () {
+    setStatus("Could not reach the CAD map right now. Please try again later.", true);
+    savedPlace();
+  });
+})();
+</script>
+</body>
+</html>
