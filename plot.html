@@ -210,6 +210,11 @@
       return rows;
     });
   }
+  // Where plots are drawn over each other, the server can answer with the other one.
+  function otherPlot(rows, props) {
+    var no = rows.find(function (r) { return /plot no/i.test(r[0]); });
+    return !!no && props.revenue_plot != null && no[1].trim() !== String(props.revenue_plot).trim();
+  }
   function showRows(rows) {
     var tb = document.querySelector("#details tbody");
     rows.forEach(function (r) {
@@ -247,6 +252,7 @@
     setStatus("Loading plot details…");
     return loadDetails(pt, props).then(function (rows) {
       if (!rows.length) throw new Error("empty");
+      if (otherPlot(rows, props)) { setStatus(note + "There is no CAD data of this plot.", true); return; }
       if (note) setStatus(note, true); else statusEl.hidden = true;
       showRows(rows);
     }).catch(function () { statusEl.hidden = false; setStatus(note + "CAD data is not available right now.", true); });
